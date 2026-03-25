@@ -1,49 +1,116 @@
 #!/bin/bash
-# Install claude-statusline
+# Install / Uninstall claude-statusline
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-SOURCE="${SCRIPT_DIR}/statusline.sh"
-TARGET="$HOME/.claude/statusline.sh"
-SETTINGS="$HOME/.claude/settings.json"
+TARGET_DIR="$HOME/.claude"
+TARGET="${TARGET_DIR}/statusline.sh"
+CONFIG_SRC="${SCRIPT_DIR}/statusline-config.json"
+CONFIG_TARGET="${TARGET_DIR}/statusline-config.json"
+SETTINGS="${TARGET_DIR}/settings.json"
 
-# Check dependencies
+usage() {
+    echo "Usage: bash install.sh [--uninstall]"
+    echo ""
+    echo "  install (default)   Copy statusline + config, configure settings.json"
+    echo "  --uninstall         Remove statusline and restore settings.json"
+    exit 0
+}
+
+# ─── Uninstall ────────────────────────────────────────────────────────────────
+if [ "${1:-}" = "--uninstall" ]; then
+    if [ -f "$TARGET" ]; then
+        rm "$TARGET"
+        echo "Removed $TARGET"
+    fi
+    if [ -f "$CONFIG_TARGET" ]; then
+        rm "$CONFIG_TARGET"
+        echo "Removed $CONFIG_TARGET"
+    fi
+    # Remove statusLine from settings.json
+    if [ -f "$SETTINGS" ]; then
+        jq 'del(.statusLine)' "$SETTINGS" > "${SETTINGS}.tmp" && mv "${SETTINGS}.tmp" "$SETTINGS"
+        echo "Removed statusLine from settings.json"
+    fi
+    # Restore backup if exists
+    LATEST_BAK=$(ls -t "${TARGET}.bak."* 2>/dev/null | head -1)
+    if [ -n "$LATEST_BAK" ]; then
+        echo "Backup available: $LATEST_BAK"
+        echo "  To restore: cp '$LATEST_BAK' '$TARGET'"
+    fi
+    echo "Uninstalled. Restart Claude Code."
+    exit 0
+fi
+
+[ "${1:-}" = "--help" ] || [ "${1:-}" = "-h" ] && usage
+
+# ─── Check dependencies ──────────────────────────────────────────────────────
+MISSING=""
 for cmd in jq git bc; do
     if ! command -v "$cmd" &>/dev/null; then
-        echo "Error: '$cmd' is required. Install it first."
-        exit 1
+        MISSING+="  - $cmd"$'\n'
     fi
 done
+if [ -n "$MISSING" ]; then
+    echo "Missing required dependencies:"
+    echo "$MISSING"
+    if [ "$(uname)" = "Darwin" ]; then
+        echo "Install with: brew install jq git bc"
+    else
+        echo "Install with: sudo apt install jq git bc"
+    fi
+    exit 1
+fi
 
-# Backup existing statusline if different
+# ─── Ensure ~/.claude exists ─────────────────────────────────────────────────
+mkdir -p "$TARGET_DIR"
+
+# ─── Backup existing statusline if different ─────────────────────────────────
 if [ -f "$TARGET" ]; then
-    if ! diff -q "$SOURCE" "$TARGET" &>/dev/null; then
+    if ! diff -q "${SCRIPT_DIR}/statusline.sh" "$TARGET" &>/dev/null; then
         BACKUP="${TARGET}.bak.$(date +%s)"
         cp "$TARGET" "$BACKUP"
-        echo "Backed up existing statusline to ${BACKUP}"
+        echo "Backed up existing statusline to $BACKUP"
     fi
 fi
 
-# Copy script
-cp "$SOURCE" "$TARGET"
+# ─── Copy statusline script ──────────────────────────────────────────────────
+cp "${SCRIPT_DIR}/statusline.sh" "$TARGET"
 chmod +x "$TARGET"
-echo "Installed statusline to ${TARGET}"
+echo "Installed statusline.sh to $TARGET"
 
-# Configure settings.json
+# ─── Copy config (only if not already present — preserve user edits) ─────────
+if [ ! -f "$CONFIG_TARGET" ]; then
+    cp "$CONFIG_SRC" "$CONFIG_TARGET"
+    echo "Installed default config to $CONFIG_TARGET"
+else
+    echo "Config already exists at $CONFIG_TARGET (preserved)"
+fi
+
+# ─── Configure settings.json ─────────────────────────────────────────────────
+EXPECTED_CMD='bash "$HOME/.claude/statusline.sh"'
 if [ -f "$SETTINGS" ]; then
     CURRENT=$(jq -r '.statusLine.command // ""' "$SETTINGS" 2>/dev/null)
-    if [ "$CURRENT" = "bash \"\$HOME/.claude/statusline.sh\"" ] || \
+    if [ "$CURRENT" = "$EXPECTED_CMD" ] || \
        [ "$CURRENT" = "~/.claude/statusline.sh" ] || \
        [ "$CURRENT" = "bash ~/.claude/statusline.sh" ]; then
         echo "Settings already configured."
     else
-        jq '.statusLine = {"type": "command", "command": "bash \"$HOME/.claude/statusline.sh\""}' "$SETTINGS" > "${SETTINGS}.tmp" && \
+        jq --arg cmd "$EXPECTED_CMD" '.statusLine = {"type": "command", "command": $cmd}' "$SETTINGS" > "${SETTINGS}.tmp" && \
         mv "${SETTINGS}.tmp" "$SETTINGS"
         echo "Updated settings.json with statusline command."
     fi
 else
-    echo '{"statusLine": {"type": "command", "command": "bash \"$HOME/.claude/statusline.sh\""}}' > "$SETTINGS"
+    jq -n --arg cmd "$EXPECTED_CMD" '{"statusLine": {"type": "command", "command": $cmd}}' > "$SETTINGS"
     echo "Created settings.json with statusline command."
 fi
 
-echo "Done! Restart Claude Code to see your new statusline."
+# ─── Summary ──────────────────────────────────────────────────────────────────
+echo ""
+echo "Installed! Restart Claude Code to see your statusline."
+echo ""
+echo "Files:"
+echo "  $TARGET                  (statusline script)"
+echo "  $CONFIG_TARGET     (toggle lines on/off)"
+echo ""
+echo "To uninstall: bash install.sh --uninstall"
