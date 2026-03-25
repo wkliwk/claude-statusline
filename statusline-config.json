@@ -1,0 +1,9 @@
+{
+  "show_header": true,
+  "show_context": true,
+  "show_stats": true,
+  "show_rate_limits": true,
+  "show_env": true,
+  "show_tools": true,
+  "show_agents": true
+}
