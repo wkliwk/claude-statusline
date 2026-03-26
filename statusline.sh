@@ -1,7 +1,7 @@
 #!/bin/bash
 # Claude Code Statusline — custom HUD combining best of claude-hud + claude-statusline
 # Reads JSON from stdin (piped by Claude Code), outputs ANSI-colored status lines
-set -euo pipefail
+set -eo pipefail
 
 input=$(cat)
 
@@ -21,6 +21,12 @@ if [ -f "$CONFIG_FILE" ]; then
         "SHOW_ENV=\(if .show_env == false then "false" else "true" end)"
     ' "$CONFIG_FILE" 2>/dev/null)" || true
 fi
+
+# ─── Initialize variables with safe defaults ────────────────────────────────
+MODEL="Unknown" MODEL_ID="" DIR="" PROJECT_DIR="" COST=0 DURATION_MS=0 API_DURATION_MS=0
+LINES_ADDED=0 LINES_REMOVED=0 PCT=0 REMAINING_PCT=100 CTX_SIZE=0 INPUT_TOKENS=0 OUTPUT_TOKENS=0
+CACHE_CREATE=0 CACHE_READ=0 TOTAL_INPUT=0 TOTAL_OUTPUT=0 EXCEEDS_200K="false" CC_VERSION="" SESSION_ID="" TRANSCRIPT=""
+RL5_PCT="" RL5_RESET="" RL7_PCT="" RL7_RESET=""
 
 # ─── Parse stdin JSON (single jq call for performance) ───────────────────────
 eval "$(echo "$input" | jq -r '
@@ -46,7 +52,7 @@ eval "$(echo "$input" | jq -r '
     @sh "CC_VERSION=\(.version // "")",
     @sh "SESSION_ID=\(.session_id // "")",
     @sh "TRANSCRIPT=\(.transcript_path // "")"
-' 2>/dev/null | tr ',' '\n')"
+' 2>/dev/null | tr ',' '\n')" || true
 
 # Rate limits (available in Claude Code v2.1.6+ with API provider)
 RL5_PCT=$(echo "$input" | jq -r '.rate_limits.five_hour.used_percentage // empty' 2>/dev/null | cut -d. -f1) || true
@@ -176,7 +182,7 @@ cache_is_stale() {
 }
 
 GIT_BRANCH="" GIT_DIRTY="" GIT_AHEAD="" GIT_BEHIND=""
-if cache_is_stale "$GIT_CACHE" 5; then
+if [ -n "$DIR" ] && cache_is_stale "$GIT_CACHE" 5; then
     if git -C "$DIR" rev-parse --git-dir >/dev/null 2>&1; then
         _branch=$(git -C "$DIR" branch --show-current 2>/dev/null || echo "")
         _dirty=""
@@ -188,7 +194,7 @@ if cache_is_stale "$GIT_CACHE" 5; then
         printf '|||\n' > "$GIT_CACHE"
     fi
 fi
-IFS='|' read -r GIT_BRANCH GIT_DIRTY GIT_AHEAD GIT_BEHIND < "$GIT_CACHE"
+[ -f "$GIT_CACHE" ] && IFS='|' read -r GIT_BRANCH GIT_DIRTY GIT_AHEAD GIT_BEHIND < "$GIT_CACHE" || true
 
 # ─── Tool activity from transcript ───────────────────────────────────────────
 TOOL_CACHE="${CACHE_DIR}/tools_${REPO_KEY}"
