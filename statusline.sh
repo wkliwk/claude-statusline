@@ -90,6 +90,24 @@ iso_to_epoch() {
     return 1
 }
 
+format_duration_until() {
+    local iso_str="$1"
+    [ -z "$iso_str" ] || [ "$iso_str" = "null" ] && return
+    local epoch
+    epoch=$(iso_to_epoch "$iso_str") || return
+    local now diff
+    now=$(date +%s)
+    diff=$(( epoch - now ))
+    [ "$diff" -le 0 ] && { printf "now"; return; }
+    if [ "$diff" -ge 86400 ]; then
+        printf "%dd" $(( diff / 86400 ))
+    elif [ "$diff" -ge 3600 ]; then
+        printf "%dh" $(( diff / 3600 ))
+    else
+        printf "%dm" $(( diff / 60 ))
+    fi
+}
+
 format_reset_time() {
     local iso_str="$1"
     local style="$2"
@@ -298,7 +316,9 @@ if [ -n "$usage_data" ] && echo "$usage_data" | jq -e . >/dev/null 2>&1; then
     five_hour_pct_color=$(color_for_pct "$five_hour_pct")
     five_hour_pct_fmt=$(printf "%3d" "$five_hour_pct")
 
+    five_hour_duration=$(format_duration_until "$five_hour_reset_iso")
     rate_lines+="${white}current${reset} ${five_hour_bar} ${five_hour_pct_color}${five_hour_pct_fmt}%${reset} ${dim}⟳${reset} ${white}${five_hour_reset}${reset}"
+    [ -n "$five_hour_duration" ] && rate_lines+=" ${dim}(${five_hour_duration})${reset}"
 
     seven_day_pct=$(echo "$usage_data" | jq -r '.seven_day.utilization // 0' | awk '{printf "%.0f", $1}')
     seven_day_reset_iso=$(echo "$usage_data" | jq -r '.seven_day.resets_at // empty')
@@ -307,7 +327,9 @@ if [ -n "$usage_data" ] && echo "$usage_data" | jq -e . >/dev/null 2>&1; then
     seven_day_pct_color=$(color_for_pct "$seven_day_pct")
     seven_day_pct_fmt=$(printf "%3d" "$seven_day_pct")
 
+    seven_day_duration=$(format_duration_until "$seven_day_reset_iso")
     rate_lines+="\n${white}weekly${reset}  ${seven_day_bar} ${seven_day_pct_color}${seven_day_pct_fmt}%${reset} ${dim}⟳${reset} ${white}${seven_day_reset}${reset}"
+    [ -n "$seven_day_duration" ] && rate_lines+=" ${dim}(${seven_day_duration})${reset}"
 
     extra_enabled=$(echo "$usage_data" | jq -r '.extra_usage.is_enabled // false')
     if [ "$extra_enabled" = "true" ]; then
