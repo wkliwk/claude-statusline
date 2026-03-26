@@ -1,401 +1,336 @@
 #!/bin/bash
-# Claude Code Statusline — custom HUD combining best of claude-hud + claude-statusline
-# Reads JSON from stdin (piped by Claude Code), outputs ANSI-colored status lines
-set -eo pipefail
+set -f
 
 input=$(cat)
 
-# ─── Config: toggle lines on/off via ~/.claude/statusline-config.json ────────
-# Lines: header (model/git/duration), context (tokens), stats (changes/speed),
-#        rate_limits (5hr/7day), tools (current tool activity)
-CONFIG_FILE="$HOME/.claude/statusline-config.json"
-SHOW_HEADER=true SHOW_CONTEXT=true SHOW_STATS=true SHOW_RATE_LIMITS=true SHOW_TOOLS=true SHOW_AGENTS=true SHOW_ENV=true
-if [ -f "$CONFIG_FILE" ]; then
-    eval "$(jq -r '
-        "SHOW_HEADER=\(if .show_header == false then "false" else "true" end)",
-        "SHOW_CONTEXT=\(if .show_context == false then "false" else "true" end)",
-        "SHOW_STATS=\(if .show_stats == false then "false" else "true" end)",
-        "SHOW_RATE_LIMITS=\(if .show_rate_limits == false then "false" else "true" end)",
-        "SHOW_TOOLS=\(if .show_tools == false then "false" else "true" end)",
-        "SHOW_AGENTS=\(if .show_agents == false then "false" else "true" end)",
-        "SHOW_ENV=\(if .show_env == false then "false" else "true" end)"
-    ' "$CONFIG_FILE" 2>/dev/null)" || true
+if [ -z "$input" ]; then
+    printf "Claude"
+    exit 0
 fi
 
-# ─── Initialize variables with safe defaults ────────────────────────────────
-MODEL="Unknown" MODEL_ID="" DIR="" PROJECT_DIR="" COST=0 DURATION_MS=0 API_DURATION_MS=0
-LINES_ADDED=0 LINES_REMOVED=0 PCT=0 REMAINING_PCT=100 CTX_SIZE=0 INPUT_TOKENS=0 OUTPUT_TOKENS=0
-CACHE_CREATE=0 CACHE_READ=0 TOTAL_INPUT=0 TOTAL_OUTPUT=0 EXCEEDS_200K="false" CC_VERSION="" SESSION_ID="" TRANSCRIPT=""
-RL5_PCT="" RL5_RESET="" RL7_PCT="" RL7_RESET=""
+# ── Colors ──────────────────────────────────────────────
+blue='\033[38;2;0;153;255m'
+orange='\033[38;2;255;176;85m'
+green='\033[38;2;0;175;80m'
+cyan='\033[38;2;86;182;194m'
+red='\033[38;2;255;85;85m'
+yellow='\033[38;2;230;200;0m'
+white='\033[38;2;220;220;220m'
+magenta='\033[38;2;180;140;255m'
+dim='\033[2m'
+reset='\033[0m'
 
-# ─── Parse stdin JSON (single jq call for performance) ───────────────────────
-eval "$(echo "$input" | jq -r '
-    @sh "MODEL=\(.model.display_name // "Unknown")",
-    @sh "MODEL_ID=\(.model.id // "")",
-    @sh "DIR=\(.workspace.current_dir // "")",
-    @sh "PROJECT_DIR=\(.workspace.project_dir // "")",
-    @sh "COST=\(.cost.total_cost_usd // 0)",
-    @sh "DURATION_MS=\(.cost.total_duration_ms // 0)",
-    @sh "API_DURATION_MS=\(.cost.total_api_duration_ms // 0)",
-    @sh "LINES_ADDED=\(.cost.total_lines_added // 0)",
-    @sh "LINES_REMOVED=\(.cost.total_lines_removed // 0)",
-    @sh "PCT=\(.context_window.used_percentage // 0)",
-    @sh "REMAINING_PCT=\(.context_window.remaining_percentage // 100)",
-    @sh "CTX_SIZE=\(.context_window.context_window_size // 0)",
-    @sh "INPUT_TOKENS=\(.context_window.current_usage.input_tokens // 0)",
-    @sh "OUTPUT_TOKENS=\(.context_window.current_usage.output_tokens // 0)",
-    @sh "CACHE_CREATE=\(.context_window.current_usage.cache_creation_input_tokens // 0)",
-    @sh "CACHE_READ=\(.context_window.current_usage.cache_read_input_tokens // 0)",
-    @sh "TOTAL_INPUT=\(.context_window.total_input_tokens // 0)",
-    @sh "TOTAL_OUTPUT=\(.context_window.total_output_tokens // 0)",
-    @sh "EXCEEDS_200K=\(.exceeds_200k_tokens // false)",
-    @sh "CC_VERSION=\(.version // "")",
-    @sh "SESSION_ID=\(.session_id // "")",
-    @sh "TRANSCRIPT=\(.transcript_path // "")"
-' 2>/dev/null | tr ',' '\n')" || true
+sep=" ${dim}│${reset} "
 
-# Rate limits (available in Claude Code v2.1.6+ with API provider)
-RL5_PCT=$(echo "$input" | jq -r '.rate_limits.five_hour.used_percentage // empty' 2>/dev/null | cut -d. -f1) || true
-RL5_RESET=$(echo "$input" | jq -r '.rate_limits.five_hour.resets_at // empty' 2>/dev/null) || true
-RL7_PCT=$(echo "$input" | jq -r '.rate_limits.seven_day.used_percentage // empty' 2>/dev/null | cut -d. -f1) || true
-RL7_RESET=$(echo "$input" | jq -r '.rate_limits.seven_day.resets_at // empty' 2>/dev/null) || true
-
-# ─── Colors (24-bit true color) ──────────────────────────────────────────────
-C_RESET='\033[0m'
-C_BOLD='\033[1m'
-C_DIM='\033[2m'
-C_BLUE='\033[38;2;100;149;237m'
-C_CYAN='\033[38;2;80;200;200m'
-C_GREEN='\033[38;2;80;200;120m'
-C_YELLOW='\033[38;2;230;190;60m'
-C_ORANGE='\033[38;2;230;140;50m'
-C_RED='\033[38;2;230;80;80m'
-C_GRAY='\033[38;2;120;120;120m'
-C_WHITE='\033[38;2;200;200;200m'
-C_MAGENTA='\033[38;2;180;120;220m'
-C_PINK='\033[38;2;220;130;180m'
-
-# ─── Helpers ──────────────────────────────────────────────────────────────────
-color_for_pct() {
-    local pct=${1:-0}
-    if [ "$pct" -ge 90 ]; then echo "$C_RED"
-    elif [ "$pct" -ge 70 ]; then echo "$C_YELLOW"
-    elif [ "$pct" -ge 50 ]; then echo "$C_ORANGE"
-    else echo "$C_GREEN"; fi
-}
-
-progress_bar() {
-    local pct=${1:-0} width=${2:-10}
-    local filled=$((pct * width / 100))
-    [ "$filled" -gt "$width" ] && filled=$width
-    local empty=$((width - filled))
-    local color
-    color=$(color_for_pct "$pct")
-    local bar="" rest=""
-    [ "$filled" -gt 0 ] && bar=$(printf "●%.0s" $(seq 1 "$filled"))
-    [ "$empty" -gt 0 ] && rest=$(printf "○%.0s" $(seq 1 "$empty"))
-    printf '%b%s%b%s%b' "$color" "$bar" "$C_GRAY" "$rest" "$C_RESET"
-}
-
-format_duration() {
-    local ms=${1:-0}
-    local total_secs=$((ms / 1000))
-    local hrs=$((total_secs / 3600))
-    local mins=$(((total_secs % 3600) / 60))
-    local secs=$((total_secs % 60))
-    if [ "$hrs" -gt 0 ]; then printf '%dh%dm' "$hrs" "$mins"
-    elif [ "$mins" -gt 0 ]; then printf '%dm%ds' "$mins" "$secs"
-    else printf '%ds' "$secs"; fi
-}
-
+# ── Helpers ─────────────────────────────────────────────
 format_tokens() {
-    local t=${1:-0}
-    if [ "$t" -ge 1000000 ]; then
-        printf '%.1fM' "$(echo "$t / 1000000" | bc -l)"
-    elif [ "$t" -ge 1000 ]; then
-        printf '%.1fk' "$(echo "$t / 1000" | bc -l)"
+    local num=$1
+    if [ "$num" -ge 1000000 ]; then
+        awk "BEGIN {printf \"%.1fm\", $num / 1000000}"
+    elif [ "$num" -ge 1000 ]; then
+        awk "BEGIN {printf \"%.0fk\", $num / 1000}"
     else
-        printf '%d' "$t"
+        printf "%d" "$num"
     fi
 }
 
-format_tokens_short() {
-    local t=${1:-0}
-    if [ "$t" -ge 1000000 ]; then
-        printf '%.0fM' "$(echo "$t / 1000000" | bc -l)"
-    elif [ "$t" -ge 1000 ]; then
-        printf '%dk' "$((t / 1000))"
-    else
-        printf '%d' "$t"
+color_for_pct() {
+    local pct=$1
+    if [ "$pct" -ge 90 ]; then printf "$red"
+    elif [ "$pct" -ge 70 ]; then printf "$yellow"
+    elif [ "$pct" -ge 50 ]; then printf "$orange"
+    else printf "$green"
     fi
 }
 
-format_reset() {
-    local iso=$1
-    [ -z "$iso" ] && return
-    local reset_epoch now_epoch diff
-    local clean="${iso%%Z}"
-    clean="${clean%%.*}"
-    if [ "$(uname)" = "Darwin" ]; then
-        reset_epoch=$(TZ=UTC date -jf "%Y-%m-%dT%H:%M:%S" "$clean" "+%s" 2>/dev/null) || return
-    else
-        reset_epoch=$(date -d "$iso" "+%s" 2>/dev/null) || return
-    fi
-    now_epoch=$(date "+%s")
-    diff=$((reset_epoch - now_epoch))
-    if [ "$diff" -le 0 ]; then
-        printf 'now'
-    elif [ "$diff" -lt 86400 ]; then
-        if [ "$(uname)" = "Darwin" ]; then date -r "$reset_epoch" "+%H:%M" 2>/dev/null
-        else date -d "@$reset_epoch" "+%H:%M" 2>/dev/null; fi
-    else
-        if [ "$(uname)" = "Darwin" ]; then date -r "$reset_epoch" "+%b %-d" 2>/dev/null
-        else date -d "@$reset_epoch" "+%b %-d" 2>/dev/null; fi
-    fi
+build_bar() {
+    local pct=$1
+    local width=$2
+    [ "$pct" -lt 0 ] 2>/dev/null && pct=0
+    [ "$pct" -gt 100 ] 2>/dev/null && pct=100
+
+    local filled=$(( pct * width / 100 ))
+    local empty=$(( width - filled ))
+    local bar_color
+    bar_color=$(color_for_pct "$pct")
+
+    local filled_str="" empty_str=""
+    for ((i=0; i<filled; i++)); do filled_str+="●"; done
+    for ((i=0; i<empty; i++)); do empty_str+="○"; done
+
+    printf "${bar_color}${filled_str}${dim}${empty_str}${reset}"
 }
 
-# ─── Provider detection ──────────────────────────────────────────────────────
-PROVIDER=""
-case "$MODEL_ID" in
-    *bedrock*|*anthropic.claude*) PROVIDER="Bedrock" ;;
-    *vertex*) PROVIDER="Vertex" ;;
-    claude-*) PROVIDER="API" ;;
-    *) PROVIDER="" ;;
+iso_to_epoch() {
+    local iso_str="$1"
+
+    local epoch
+    epoch=$(date -d "${iso_str}" +%s 2>/dev/null)
+    if [ -n "$epoch" ]; then
+        echo "$epoch"
+        return 0
+    fi
+
+    local stripped="${iso_str%%.*}"
+    stripped="${stripped%%Z}"
+    stripped="${stripped%%+*}"
+    stripped="${stripped%%-[0-9][0-9]:[0-9][0-9]}"
+
+    if [[ "$iso_str" == *"Z"* ]] || [[ "$iso_str" == *"+00:00"* ]] || [[ "$iso_str" == *"-00:00"* ]]; then
+        epoch=$(env TZ=UTC date -j -f "%Y-%m-%dT%H:%M:%S" "$stripped" +%s 2>/dev/null)
+    else
+        epoch=$(date -j -f "%Y-%m-%dT%H:%M:%S" "$stripped" +%s 2>/dev/null)
+    fi
+
+    if [ -n "$epoch" ]; then
+        echo "$epoch"
+        return 0
+    fi
+
+    return 1
+}
+
+format_reset_time() {
+    local iso_str="$1"
+    local style="$2"
+    [ -z "$iso_str" ] || [ "$iso_str" = "null" ] && return
+
+    local epoch
+    epoch=$(iso_to_epoch "$iso_str")
+    [ -z "$epoch" ] && return
+
+    local result=""
+    case "$style" in
+        time)
+            result=$(date -j -r "$epoch" +"%l:%M%p" 2>/dev/null | sed 's/^ //; s/\.//g' | tr '[:upper:]' '[:lower:]')
+            [ -z "$result" ] && result=$(date -d "@$epoch" +"%l:%M%P" 2>/dev/null | sed 's/^ //; s/\.//g')
+            ;;
+        datetime)
+            result=$(date -j -r "$epoch" +"%b %-d, %l:%M%p" 2>/dev/null | sed 's/  / /g; s/^ //; s/\.//g' | tr '[:upper:]' '[:lower:]')
+            [ -z "$result" ] && result=$(date -d "@$epoch" +"%b %-d, %l:%M%P" 2>/dev/null | sed 's/  / /g; s/^ //; s/\.//g')
+            ;;
+        *)
+            result=$(date -j -r "$epoch" +"%b %-d" 2>/dev/null | tr '[:upper:]' '[:lower:]')
+            [ -z "$result" ] && result=$(date -d "@$epoch" +"%b %-d" 2>/dev/null)
+            ;;
+    esac
+    printf "%s" "$result"
+}
+
+# ── Extract JSON data ───────────────────────────────────
+model_name=$(echo "$input" | jq -r '.model.display_name // "Claude"')
+cost=$(echo "$input" | jq -r '.cost.total_cost_usd // 0')
+
+size=$(echo "$input" | jq -r '.context_window.context_window_size // 200000')
+[ "$size" -eq 0 ] 2>/dev/null && size=200000
+
+input_tokens=$(echo "$input" | jq -r '.context_window.current_usage.input_tokens // 0')
+cache_create=$(echo "$input" | jq -r '.context_window.current_usage.cache_creation_input_tokens // 0')
+cache_read=$(echo "$input" | jq -r '.context_window.current_usage.cache_read_input_tokens // 0')
+current=$(( input_tokens + cache_create + cache_read ))
+
+used_tokens=$(format_tokens $current)
+total_tokens=$(format_tokens $size)
+
+if [ "$size" -gt 0 ]; then
+    pct_used=$(( current * 100 / size ))
+else
+    pct_used=0
+fi
+
+effort="default"
+settings_path="$HOME/.claude/settings.json"
+if [ -f "$settings_path" ]; then
+    effort=$(jq -r '.effortLevel // "default"' "$settings_path" 2>/dev/null)
+fi
+
+# ── LINE 1: Model │ Context % │ Directory (branch) │ Session │ Thinking ──
+pct_color=$(color_for_pct "$pct_used")
+cwd=$(echo "$input" | jq -r '.cwd // ""')
+[ -z "$cwd" ] || [ "$cwd" = "null" ] && cwd=$(pwd)
+dirname=$(basename "$cwd")
+
+git_branch=""
+git_dirty=""
+if git -C "$cwd" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    git_branch=$(git -C "$cwd" symbolic-ref --short HEAD 2>/dev/null)
+    if [ -n "$(git -C "$cwd" status --porcelain 2>/dev/null)" ]; then
+        git_dirty="*"
+    fi
+fi
+
+session_duration=""
+session_start=$(echo "$input" | jq -r '.session.start_time // empty')
+if [ -n "$session_start" ] && [ "$session_start" != "null" ]; then
+    start_epoch=$(iso_to_epoch "$session_start")
+    if [ -n "$start_epoch" ]; then
+        now_epoch=$(date +%s)
+        elapsed=$(( now_epoch - start_epoch ))
+        if [ "$elapsed" -ge 3600 ]; then
+            session_duration="$(( elapsed / 3600 ))h$(( (elapsed % 3600) / 60 ))m"
+        elif [ "$elapsed" -ge 60 ]; then
+            session_duration="$(( elapsed / 60 ))m"
+        else
+            session_duration="${elapsed}s"
+        fi
+    fi
+fi
+
+line1="${blue}${model_name}${reset}"
+line1+="${sep}"
+line1+="✍️ ${pct_color}${pct_used}%${reset}"
+line1+="${sep}"
+line1+="${cyan}${dirname}${reset}"
+if [ -n "$git_branch" ]; then
+    line1+=" ${green}(${git_branch}${red}${git_dirty}${green})${reset}"
+fi
+if [ -n "$session_duration" ]; then
+    line1+="${sep}"
+    line1+="${dim}⏱ ${reset}${white}${session_duration}${reset}"
+fi
+line1+="${sep}"
+case "$effort" in
+    high)   line1+="${magenta}● ${effort}${reset}" ;;
+    medium) line1+="${dim}◑ ${effort}${reset}" ;;
+    low)    line1+="${dim}◔ ${effort}${reset}" ;;
+    *)      line1+="${dim}◑ ${effort}${reset}" ;;
 esac
 
-# ─── Git info (cached for 5s) ────────────────────────────────────────────────
-CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/claude-statusline"
-mkdir -p "$CACHE_DIR" 2>/dev/null || true
-REPO_KEY=$(printf '%s' "$DIR" | tr '/ ' '__')
-GIT_CACHE="${CACHE_DIR}/${REPO_KEY}"
+cost_check=$(awk "BEGIN {print ($cost > 0)}")
+if [ "$cost_check" = "1" ]; then
+    cost_fmt=$(awk "BEGIN {printf \"\$%.2f\", $cost}")
+    line1+="${sep}${yellow}${cost_fmt}${reset}"
+fi
 
-cache_is_stale() {
-    local file=$1 max_age=${2:-5}
-    [ ! -f "$file" ] && return 0
-    local mtime
-    if [ "$(uname)" = "Darwin" ]; then
-        mtime=$(stat -f %m "$file" 2>/dev/null || echo 0)
-    else
-        mtime=$(stat -c %Y "$file" 2>/dev/null || echo 0)
+# ── OAuth token resolution ──────────────────────────────
+get_oauth_token() {
+    local token=""
+
+    if [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ]; then
+        echo "$CLAUDE_CODE_OAUTH_TOKEN"
+        return 0
     fi
-    [ $(( $(date +%s) - mtime )) -gt "$max_age" ]
+
+    if command -v security >/dev/null 2>&1; then
+        local blob
+        blob=$(security find-generic-password -s "Claude Code-credentials" -w 2>/dev/null)
+        if [ -n "$blob" ]; then
+            token=$(echo "$blob" | jq -r '.claudeAiOauth.accessToken // empty' 2>/dev/null)
+            if [ -n "$token" ] && [ "$token" != "null" ]; then
+                echo "$token"
+                return 0
+            fi
+        fi
+    fi
+
+    local creds_file="${HOME}/.claude/.credentials.json"
+    if [ -f "$creds_file" ]; then
+        token=$(jq -r '.claudeAiOauth.accessToken // empty' "$creds_file" 2>/dev/null)
+        if [ -n "$token" ] && [ "$token" != "null" ]; then
+            echo "$token"
+            return 0
+        fi
+    fi
+
+    if command -v secret-tool >/dev/null 2>&1; then
+        local blob
+        blob=$(timeout 2 secret-tool lookup service "Claude Code-credentials" 2>/dev/null)
+        if [ -n "$blob" ]; then
+            token=$(echo "$blob" | jq -r '.claudeAiOauth.accessToken // empty' 2>/dev/null)
+            if [ -n "$token" ] && [ "$token" != "null" ]; then
+                echo "$token"
+                return 0
+            fi
+        fi
+    fi
+
+    echo ""
 }
 
-GIT_BRANCH="" GIT_DIRTY="" GIT_AHEAD="" GIT_BEHIND=""
-if [ -n "$DIR" ] && cache_is_stale "$GIT_CACHE" 5; then
-    if git -C "$DIR" rev-parse --git-dir >/dev/null 2>&1; then
-        _branch=$(git -C "$DIR" branch --show-current 2>/dev/null || echo "")
-        _dirty=""
-        [ -n "$(git -C "$DIR" status --porcelain 2>/dev/null | head -1)" ] && _dirty="*"
-        _ahead=$(git -C "$DIR" rev-list --count @{upstream}..HEAD 2>/dev/null || echo "0")
-        _behind=$(git -C "$DIR" rev-list --count HEAD..@{upstream} 2>/dev/null || echo "0")
-        printf '%s|%s|%s|%s\n' "$_branch" "$_dirty" "$_ahead" "$_behind" > "$GIT_CACHE"
-    else
-        printf '|||\n' > "$GIT_CACHE"
+# ── Fetch usage data (cached) ──────────────────────────
+cache_file="/tmp/claude/statusline-usage-cache.json"
+cache_max_age=60
+mkdir -p /tmp/claude
+
+needs_refresh=true
+usage_data=""
+
+if [ -f "$cache_file" ]; then
+    cache_mtime=$(stat -c %Y "$cache_file" 2>/dev/null || stat -f %m "$cache_file" 2>/dev/null)
+    now=$(date +%s)
+    cache_age=$(( now - cache_mtime ))
+    if [ "$cache_age" -lt "$cache_max_age" ]; then
+        needs_refresh=false
+        usage_data=$(cat "$cache_file" 2>/dev/null)
     fi
 fi
-[ -f "$GIT_CACHE" ] && IFS='|' read -r GIT_BRANCH GIT_DIRTY GIT_AHEAD GIT_BEHIND < "$GIT_CACHE" || true
 
-# ─── Tool activity from transcript ───────────────────────────────────────────
-TOOL_CACHE="${CACHE_DIR}/tools_${REPO_KEY}"
-TOOL_LINE=""
-if [ -n "$TRANSCRIPT" ] && [ -f "$TRANSCRIPT" ] && cache_is_stale "$TOOL_CACHE" 2; then
-    TOOL_LINE=$(tail -50 "$TRANSCRIPT" 2>/dev/null | jq -rs '
-        [.[] | select(.type == "assistant") | .message.content[]? |
-         select(.type == "tool_use")] | last(.[]) |
-        if . then
-            .name + (if .input.command then " (" + (.input.command | split("\n")[0] | .[:40]) + ")"
-                     elif .input.file_path then " (" + (.input.file_path | split("/") | last) + ")"
-                     elif .input.pattern then " (" + .input.pattern + ")"
-                     else "" end)
-        else "" end
-    ' 2>/dev/null || echo "")
-    printf '%s' "$TOOL_LINE" > "$TOOL_CACHE"
-else
-    TOOL_LINE=$(cat "$TOOL_CACHE" 2>/dev/null || echo "")
-fi
-
-# ─── Agent tracking from transcript ───────────────────────────────────────────
-AGENT_CACHE="${CACHE_DIR}/agents_${REPO_KEY}"
-AGENT_LINE=""
-if [ "$SHOW_AGENTS" = "true" ] && [ -n "$TRANSCRIPT" ] && [ -f "$TRANSCRIPT" ] && cache_is_stale "$AGENT_CACHE" 3; then
-    AGENT_LINE=$(tail -100 "$TRANSCRIPT" 2>/dev/null | jq -rs '
-        # Find Agent tool_use calls and their results
-        [.[] | select(.type == "assistant") | .message.content[]? |
-         select(.type == "tool_use" and .name == "Agent")] as $agents |
-        [.[] | select(.type == "tool") | .content[]? |
-         select(.type == "tool_result")] | map(.tool_use_id) as $done_ids |
-        [$agents[] | select(.id as $id | $done_ids | index($id) | not)] |
-        if length > 0 then
-            [.[] | .input |
-                (if .description then .description else "agent" end) +
-                (if .subagent_type then " [\(.subagent_type)]" else "" end)
-            ] | join(", ")
-        else "" end
-    ' 2>/dev/null || echo "")
-    printf '%s' "$AGENT_LINE" > "$AGENT_CACHE"
-else
-    AGENT_LINE=$(cat "$AGENT_CACHE" 2>/dev/null || echo "")
-fi
-
-# ─── Environment info (cached for 30s) ───────────────────────────────────────
-ENV_CACHE="${CACHE_DIR}/env_${REPO_KEY}"
-ENV_LINE=""
-if [ "$SHOW_ENV" = "true" ] && cache_is_stale "$ENV_CACHE" 30; then
-    # Count CLAUDE.md files
-    CLAUDE_MD_COUNT=0
-    [ -f "$HOME/.claude/CLAUDE.md" ] && CLAUDE_MD_COUNT=$((CLAUDE_MD_COUNT + 1))
-    [ -f "$DIR/CLAUDE.md" ] && CLAUDE_MD_COUNT=$((CLAUDE_MD_COUNT + 1))
-    [ -f "$PROJECT_DIR/CLAUDE.md" ] && [ "$PROJECT_DIR" != "$DIR" ] && CLAUDE_MD_COUNT=$((CLAUDE_MD_COUNT + 1))
-
-    # Count MCP servers from settings
-    MCP_COUNT=0
-    for f in "$HOME/.claude/settings.json" "$HOME/.claude/settings.local.json" "$DIR/.claude/settings.json" "$DIR/.claude/settings.local.json"; do
-        if [ -f "$f" ]; then
-            _c=$(jq -r '.mcpServers // {} | length' "$f" 2>/dev/null || echo 0)
-            MCP_COUNT=$((MCP_COUNT + _c))
+if $needs_refresh; then
+    token=$(get_oauth_token)
+    if [ -n "$token" ] && [ "$token" != "null" ]; then
+        response=$(curl -s --max-time 5 \
+            -H "Accept: application/json" \
+            -H "Content-Type: application/json" \
+            -H "Authorization: Bearer $token" \
+            -H "anthropic-beta: oauth-2025-04-20" \
+            -H "User-Agent: claude-code/2.1.34" \
+            "https://api.anthropic.com/api/oauth/usage" 2>/dev/null)
+        if [ -n "$response" ] && echo "$response" | jq -e '.five_hour' >/dev/null 2>&1; then
+            usage_data="$response"
+            echo "$response" > "$cache_file"
         fi
-    done
+    fi
+    if [ -z "$usage_data" ] && [ -f "$cache_file" ]; then
+        usage_data=$(cat "$cache_file" 2>/dev/null)
+    fi
+fi
 
-    # Count hooks
-    HOOK_COUNT=0
-    for f in "$HOME/.claude/settings.json" "$HOME/.claude/settings.local.json" "$DIR/.claude/settings.json" "$DIR/.claude/settings.local.json"; do
-        if [ -f "$f" ]; then
-            _c=$(jq -r '[.hooks // {} | to_entries[] | .value | length] | add // 0' "$f" 2>/dev/null || echo 0)
-            HOOK_COUNT=$((HOOK_COUNT + _c))
+# ── Rate limit lines ────────────────────────────────────
+rate_lines=""
+
+if [ -n "$usage_data" ] && echo "$usage_data" | jq -e . >/dev/null 2>&1; then
+    bar_width=10
+
+    five_hour_pct=$(echo "$usage_data" | jq -r '.five_hour.utilization // 0' | awk '{printf "%.0f", $1}')
+    five_hour_reset_iso=$(echo "$usage_data" | jq -r '.five_hour.resets_at // empty')
+    five_hour_reset=$(format_reset_time "$five_hour_reset_iso" "time")
+    five_hour_bar=$(build_bar "$five_hour_pct" "$bar_width")
+    five_hour_pct_color=$(color_for_pct "$five_hour_pct")
+    five_hour_pct_fmt=$(printf "%3d" "$five_hour_pct")
+
+    rate_lines+="${white}current${reset} ${five_hour_bar} ${five_hour_pct_color}${five_hour_pct_fmt}%${reset} ${dim}⟳${reset} ${white}${five_hour_reset}${reset}"
+
+    seven_day_pct=$(echo "$usage_data" | jq -r '.seven_day.utilization // 0' | awk '{printf "%.0f", $1}')
+    seven_day_reset_iso=$(echo "$usage_data" | jq -r '.seven_day.resets_at // empty')
+    seven_day_reset=$(format_reset_time "$seven_day_reset_iso" "datetime")
+    seven_day_bar=$(build_bar "$seven_day_pct" "$bar_width")
+    seven_day_pct_color=$(color_for_pct "$seven_day_pct")
+    seven_day_pct_fmt=$(printf "%3d" "$seven_day_pct")
+
+    rate_lines+="\n${white}weekly${reset}  ${seven_day_bar} ${seven_day_pct_color}${seven_day_pct_fmt}%${reset} ${dim}⟳${reset} ${white}${seven_day_reset}${reset}"
+
+    extra_enabled=$(echo "$usage_data" | jq -r '.extra_usage.is_enabled // false')
+    if [ "$extra_enabled" = "true" ]; then
+        extra_pct=$(echo "$usage_data" | jq -r '.extra_usage.utilization // 0' | awk '{printf "%.0f", $1}')
+        extra_used=$(echo "$usage_data" | jq -r '.extra_usage.used_credits // 0' | awk '{printf "%.2f", $1/100}')
+        extra_limit=$(echo "$usage_data" | jq -r '.extra_usage.monthly_limit // 0' | awk '{printf "%.2f", $1/100}')
+        extra_bar=$(build_bar "$extra_pct" "$bar_width")
+        extra_pct_color=$(color_for_pct "$extra_pct")
+
+        extra_reset=$(date -v+1m -v1d +"%b %-d" 2>/dev/null | tr '[:upper:]' '[:lower:]')
+        if [ -z "$extra_reset" ]; then
+            extra_reset=$(date -d "$(date +%Y-%m-01) +1 month" +"%b %-d" 2>/dev/null | tr '[:upper:]' '[:lower:]')
         fi
-    done
 
-    printf '%s|%s|%s\n' "$CLAUDE_MD_COUNT" "$MCP_COUNT" "$HOOK_COUNT" > "$ENV_CACHE"
-fi
-if [ "$SHOW_ENV" = "true" ] && [ -f "$ENV_CACHE" ]; then
-    IFS='|' read -r CLAUDE_MD_COUNT MCP_COUNT HOOK_COUNT < "$ENV_CACHE"
-fi
-
-# ─── Separator ────────────────────────────────────────────────────────────────
-SEP="${C_GRAY}│${C_RESET}"
-
-# ─── LINE 1: Model + Provider │ Project (branch) │ Duration │ Cost ───────────
-DIR_NAME="${DIR##*/}"
-DURATION=$(format_duration "$DURATION_MS")
-CTX_COLOR=$(color_for_pct "$PCT")
-
-if [ "$SHOW_HEADER" = "true" ]; then
-    LINE1="${C_BLUE}${C_BOLD}${MODEL}${C_RESET}"
-    [ -n "$PROVIDER" ] && LINE1+=" ${C_GRAY}${PROVIDER}${C_RESET}"
-    LINE1+=" ${SEP} ${C_CYAN}${DIR_NAME}${C_RESET}"
-
-    if [ -n "$GIT_BRANCH" ]; then
-        GIT_EXTRA=""
-        [ "${GIT_AHEAD:-0}" -gt 0 ] && GIT_EXTRA+="↑${GIT_AHEAD}"
-        [ "${GIT_BEHIND:-0}" -gt 0 ] && GIT_EXTRA+="↓${GIT_BEHIND}"
-        LINE1+=" ${C_GREEN}(${GIT_BRANCH}${C_RED}${GIT_DIRTY}${C_YELLOW}${GIT_EXTRA}${C_GREEN})${C_RESET}"
+        extra_col="${white}extra${reset}   ${extra_bar} ${extra_pct_color}\$${extra_used}${dim}/${reset}${white}\$${extra_limit}${reset}"
+        extra_reset_line="${dim}resets ${reset}${white}${extra_reset}${reset}"
+        rate_lines+="\n${extra_col}"
+        rate_lines+="\n${extra_reset_line}"
     fi
-
-    LINE1+=" ${SEP} ${C_GRAY}${DURATION}${C_RESET}"
-
-    if [ "$(echo "$COST > 0" | bc 2>/dev/null)" = "1" ]; then
-        COST_FMT=$(printf '$%.2f' "$COST")
-        LINE1+=" ${SEP} ${C_YELLOW}${COST_FMT}${C_RESET}"
-    fi
-
-    [ -n "$CC_VERSION" ] && LINE1+=" ${SEP} ${C_GRAY}v${CC_VERSION}${C_RESET}"
-
-    echo -e "$LINE1"
 fi
 
-# ─── LINE 2: Context window detail ───────────────────────────────────────────
-if [ "$SHOW_CONTEXT" = "true" ]; then
-    USED_TOTAL=$((INPUT_TOKENS + OUTPUT_TOKENS + CACHE_CREATE + CACHE_READ))
+# ── Output ──────────────────────────────────────────────
+printf "%b" "$line1"
+[ -n "$rate_lines" ] && printf "\n\n%b" "$rate_lines"
 
-    LINE2="$(progress_bar "$PCT" 15) ${CTX_COLOR}${C_BOLD}${PCT}%${C_RESET}"
-    LINE2+=" ${C_GRAY}used${C_RESET}"
-
-    LINE2+="  ${C_WHITE}in:${C_RESET}${C_CYAN}$(format_tokens_short "$TOTAL_INPUT")${C_RESET}"
-    LINE2+=" ${C_WHITE}out:${C_RESET}${C_MAGENTA}$(format_tokens_short "$TOTAL_OUTPUT")${C_RESET}"
-
-    if [ "$CACHE_READ" -gt 0 ] || [ "$CACHE_CREATE" -gt 0 ]; then
-        LINE2+=" ${C_WHITE}cache:${C_RESET}${C_GREEN}$(format_tokens_short "$CACHE_READ")r${C_RESET}"
-        [ "$CACHE_CREATE" -gt 0 ] && LINE2+="${C_ORANGE}+$(format_tokens_short "$CACHE_CREATE")w${C_RESET}"
-    fi
-
-    # Token remaining
-    REMAINING_TOKENS=$((CTX_SIZE * REMAINING_PCT / 100))
-    REMAIN_COLOR=$(color_for_pct "$PCT")
-    LINE2+="  ${C_GRAY}(${C_RESET}${REMAIN_COLOR}$(format_tokens_short "$REMAINING_TOKENS") left${C_RESET}${C_GRAY} of $(format_tokens_short "$CTX_SIZE"))${C_RESET}"
-
-    if [ "$EXCEEDS_200K" = "true" ]; then
-        LINE2+=" ${C_RED}${C_BOLD}[>200k]${C_RESET}"
-    fi
-
-    echo -e "$LINE2"
-fi
-
-# ─── LINE 3: Code changes + API performance ──────────────────────────────────
-if [ "$SHOW_STATS" = "true" ]; then
-    LINE3=""
-
-    if [ "$LINES_ADDED" -gt 0 ] || [ "$LINES_REMOVED" -gt 0 ]; then
-        LINE3+="${C_GREEN}+${LINES_ADDED}${C_RESET} ${C_RED}-${LINES_REMOVED}${C_RESET} lines"
-    fi
-
-    if [ "$API_DURATION_MS" -gt 0 ] && [ "$DURATION_MS" -gt 0 ]; then
-        API_DUR=$(format_duration "$API_DURATION_MS")
-        API_PCT=$((API_DURATION_MS * 100 / DURATION_MS))
-        [ -n "$LINE3" ] && LINE3+="  ${SEP}  "
-        LINE3+="${C_WHITE}api:${C_RESET} ${C_CYAN}${API_DUR}${C_RESET} ${C_GRAY}(${API_PCT}% of session)${C_RESET}"
-    fi
-
-    if [ "$TOTAL_OUTPUT" -gt 0 ] && [ "$API_DURATION_MS" -gt 1000 ]; then
-        API_SECS=$((API_DURATION_MS / 1000))
-        TPS=$((TOTAL_OUTPUT / API_SECS))
-        [ -n "$LINE3" ] && LINE3+="  ${SEP}  "
-        LINE3+="${C_WHITE}speed:${C_RESET} ${C_PINK}${TPS} tok/s${C_RESET}"
-    fi
-
-    [ -n "$LINE3" ] && echo -e "$LINE3"
-fi
-
-# ─── LINE 4: Rate limits (if available) ──────────────────────────────────────
-if [ "$SHOW_RATE_LIMITS" = "true" ] && { [ -n "$RL5_PCT" ] || [ -n "$RL7_PCT" ]; }; then
-    LINE4=""
-    if [ -n "$RL5_PCT" ]; then
-        RL5_COLOR=$(color_for_pct "$RL5_PCT")
-        RL5_RESET_FMT=$(format_reset "$RL5_RESET")
-        LINE4+="${C_WHITE}5hr${C_RESET} $(progress_bar "$RL5_PCT" 10) ${RL5_COLOR}${RL5_PCT}%${C_RESET}"
-        [ -n "$RL5_RESET_FMT" ] && LINE4+=" ${C_GRAY}⟳ ${RL5_RESET_FMT}${C_RESET}"
-    fi
-    if [ -n "$RL7_PCT" ]; then
-        [ -n "$LINE4" ] && LINE4+="  ${SEP}  "
-        RL7_COLOR=$(color_for_pct "$RL7_PCT")
-        RL7_RESET_FMT=$(format_reset "$RL7_RESET")
-        LINE4+="${C_WHITE}7day${C_RESET} $(progress_bar "$RL7_PCT" 10) ${RL7_COLOR}${RL7_PCT}%${C_RESET}"
-        [ -n "$RL7_RESET_FMT" ] && LINE4+=" ${C_GRAY}⟳ ${RL7_RESET_FMT}${C_RESET}"
-    fi
-    echo -e "$LINE4"
-fi
-
-# ─── LINE 5: Environment info ─────────────────────────────────────────────────
-if [ "$SHOW_ENV" = "true" ]; then
-    ENV_PARTS=""
-    [ "${CLAUDE_MD_COUNT:-0}" -gt 0 ] && ENV_PARTS+="${C_CYAN}${CLAUDE_MD_COUNT}${C_RESET}${C_GRAY} CLAUDE.md${C_RESET}"
-    if [ "${MCP_COUNT:-0}" -gt 0 ]; then
-        [ -n "$ENV_PARTS" ] && ENV_PARTS+="  ${SEP}  "
-        ENV_PARTS+="${C_CYAN}${MCP_COUNT}${C_RESET}${C_GRAY} MCPs${C_RESET}"
-    fi
-    if [ "${HOOK_COUNT:-0}" -gt 0 ]; then
-        [ -n "$ENV_PARTS" ] && ENV_PARTS+="  ${SEP}  "
-        ENV_PARTS+="${C_CYAN}${HOOK_COUNT}${C_RESET}${C_GRAY} hooks${C_RESET}"
-    fi
-    [ -n "$ENV_PARTS" ] && echo -e "$ENV_PARTS"
-fi
-
-# ─── LINE 6: Tool activity (if any) ──────────────────────────────────────────
-if [ "$SHOW_TOOLS" = "true" ] && [ -n "$TOOL_LINE" ]; then
-    echo -e "${C_MAGENTA}⚡${C_RESET} ${C_DIM}${TOOL_LINE}${C_RESET}"
-fi
-
-# ─── LINE 7: Agent tracking (if any running) ─────────────────────────────────
-if [ "$SHOW_AGENTS" = "true" ] && [ -n "$AGENT_LINE" ]; then
-    echo -e "${C_BLUE}⚙${C_RESET} ${C_WHITE}agents:${C_RESET} ${C_DIM}${AGENT_LINE}${C_RESET}"
-fi
+exit 0
