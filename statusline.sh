@@ -46,6 +46,7 @@ color_for_pct() {
 build_bar() {
     local pct=$1
     local width=$2
+    local target=${3:-}
     [ "$pct" -lt 0 ] 2>/dev/null && pct=0
     [ "$pct" -gt 100 ] 2>/dev/null && pct=100
 
@@ -53,6 +54,22 @@ build_bar() {
     local empty=$(( width - filled ))
     local bar_color
     bar_color=$(color_for_pct "$pct")
+
+    # pace markers (ai-pa#203): goal is the full bar (cyan ○);
+    # a bold cyan ◎ marks where pace says you should be
+    if [[ "$target" =~ ^[0-9]+$ ]]; then
+        [ "$target" -gt 100 ] && target=100
+        local mcell=$(( (target * width + 50) / 100 - 1 ))
+        local out="" i
+        for ((i=0; i<width; i++)); do
+            if [ "$i" -eq "$mcell" ]; then out+="\033[1;36m◎"
+            elif [ "$i" -lt "$filled" ]; then out+="${bar_color}●"
+            else out+="\033[36m○"
+            fi
+        done
+        printf "${out}${reset}"
+        return
+    fi
 
     local filled_str="" empty_str=""
     for ((i=0; i<filled; i++)); do filled_str+="●"; done
@@ -156,12 +173,6 @@ else
     pct_used=0
 fi
 
-effort="default"
-settings_path="$HOME/.claude/settings.json"
-if [ -f "$settings_path" ]; then
-    effort=$(jq -r '.effortLevel // "default"' "$settings_path" 2>/dev/null)
-fi
-
 # ── LINE 1: Model │ Context % │ Directory (branch) │ Session │ Thinking ──
 pct_color=$(color_for_pct "$pct_used")
 cwd=$(echo "$input" | jq -r '.cwd // ""')
@@ -194,30 +205,38 @@ if [ -n "$session_start" ] && [ "$session_start" != "null" ]; then
     fi
 fi
 
+# ── Dynamic task label (written by agent) ────────────
+cc_task_label=""
+task_dir_hash=$(printf '%s' "$cwd" | md5 -q 2>/dev/null || printf '%s' "$cwd" | md5sum 2>/dev/null | cut -c1-8)
+task_file="/tmp/claude/cc-task-${task_dir_hash}.txt"
+if [ -f "$task_file" ]; then
+    cc_task_label=$(head -1 "$task_file" 2>/dev/null)
+fi
+
 line1="${blue}${model_name}${reset}"
 line1+="${sep}"
 line1+="✍️ ${pct_color}${pct_used}%${reset}"
-line1+="${sep}"
-line1+="${cyan}${dirname}${reset}"
-if [ -n "$git_branch" ]; then
-    line1+=" ${green}(${git_branch}${red}${git_dirty}${green})${reset}"
-fi
 if [ -n "$session_duration" ]; then
     line1+="${sep}"
     line1+="${dim}⏱ ${reset}${white}${session_duration}${reset}"
 fi
-line1+="${sep}"
-case "$effort" in
-    high)   line1+="${magenta}● ${effort}${reset}" ;;
-    medium) line1+="${dim}◑ ${effort}${reset}" ;;
-    low)    line1+="${dim}◔ ${effort}${reset}" ;;
-    *)      line1+="${dim}◑ ${effort}${reset}" ;;
-esac
-
 cost_check=$(awk "BEGIN {print ($cost > 0)}")
 if [ "$cost_check" = "1" ]; then
     cost_fmt=$(awk "BEGIN {printf \"\$%.2f\", $cost}")
     line1+="${sep}${yellow}${cost_fmt}${reset}"
+fi
+
+# ── LINE 2: Directory (branch) │ Task label ──
+line2="${cyan}${dirname}${reset}"
+if [ -n "$git_branch" ]; then
+    line2+=" ${green}(${git_branch}${red}${git_dirty}${green})${reset}"
+fi
+if [ -n "$cc_task_label" ]; then
+    if [[ "$cc_task_label" == ✓* ]]; then
+        line2+="${sep}${dim}▸ ${cc_task_label}${reset}"
+    else
+        line2+="${sep}${magenta}▸ ${cc_task_label}${reset}"
+    fi
 fi
 
 # ── OAuth token resolution ──────────────────────────────
@@ -309,27 +328,41 @@ rate_lines=""
 if [ -n "$usage_data" ] && echo "$usage_data" | jq -e . >/dev/null 2>&1; then
     bar_width=10
 
+    # pace targets (ai-pa#203): one python call gives bar targets and the pace line
+    pace_out=$(printf '%s' "$usage_data" | python3 "$HOME/.claude/statusline-pace.py" --sl 2>/dev/null)
+    pace_targets=${pace_out%%$'\n'*}
+    pace_line=${pace_out#*$'\n'}
+    [ "$pace_out" = "$pace_targets" ] && pace_line=""
+    five_target=${pace_targets% *}
+    week_target=${pace_targets#* }
+    five_mark_txt="" week_mark_txt=""
+    [[ "$five_target" =~ ^[0-9]+$ ]] && five_mark_txt=" \033[1;36m◎${five_target}%${reset}"
+    [[ "$week_target" =~ ^[0-9]+$ ]] && week_mark_txt=" \033[1;36m◎${week_target}%${reset}"
+
     five_hour_pct=$(echo "$usage_data" | jq -r '.five_hour.utilization // 0' | awk '{printf "%.0f", $1}')
     five_hour_reset_iso=$(echo "$usage_data" | jq -r '.five_hour.resets_at // empty')
     five_hour_reset=$(format_reset_time "$five_hour_reset_iso" "time")
-    five_hour_bar=$(build_bar "$five_hour_pct" "$bar_width")
+    five_hour_bar=$(build_bar "$five_hour_pct" "$bar_width" "$five_target")
     five_hour_pct_color=$(color_for_pct "$five_hour_pct")
     five_hour_pct_fmt=$(printf "%3d" "$five_hour_pct")
 
     five_hour_duration=$(format_duration_until "$five_hour_reset_iso")
-    rate_lines+="${white}current${reset} ${five_hour_bar} ${five_hour_pct_color}${five_hour_pct_fmt}%${reset} ${dim}⟳${reset} ${white}${five_hour_reset}${reset}"
+    rate_lines+="${white}current${reset} ${five_hour_bar} ${five_hour_pct_color}${five_hour_pct_fmt}%${reset}${five_mark_txt} ${dim}⟳${reset} ${white}${five_hour_reset}${reset}"
     [ -n "$five_hour_duration" ] && rate_lines+=" ${dim}(${five_hour_duration})${reset}"
 
     seven_day_pct=$(echo "$usage_data" | jq -r '.seven_day.utilization // 0' | awk '{printf "%.0f", $1}')
     seven_day_reset_iso=$(echo "$usage_data" | jq -r '.seven_day.resets_at // empty')
     seven_day_reset=$(format_reset_time "$seven_day_reset_iso" "datetime")
-    seven_day_bar=$(build_bar "$seven_day_pct" "$bar_width")
+    seven_day_bar=$(build_bar "$seven_day_pct" "$bar_width" "$week_target")
     seven_day_pct_color=$(color_for_pct "$seven_day_pct")
     seven_day_pct_fmt=$(printf "%3d" "$seven_day_pct")
 
     seven_day_duration=$(format_duration_until "$seven_day_reset_iso")
-    rate_lines+="\n${white}weekly${reset}  ${seven_day_bar} ${seven_day_pct_color}${seven_day_pct_fmt}%${reset} ${dim}⟳${reset} ${white}${seven_day_reset}${reset}"
+    rate_lines+="\n${white}weekly${reset}  ${seven_day_bar} ${seven_day_pct_color}${seven_day_pct_fmt}%${reset}${week_mark_txt} ${dim}⟳${reset} ${white}${seven_day_reset}${reset}"
     [ -n "$seven_day_duration" ] && rate_lines+=" ${dim}(${seven_day_duration})${reset}"
+
+    # pace line (ai-pa#203): reads the usage JSON already in hand, no network
+    [ -n "$pace_line" ] && rate_lines+="\n${pace_line}"
 
     extra_enabled=$(echo "$usage_data" | jq -r '.extra_usage.is_enabled // false')
     if [ "$extra_enabled" = "true" ]; then
@@ -353,6 +386,7 @@ fi
 
 # ── Output ──────────────────────────────────────────────
 printf "%b" "$line1"
+printf "\n%b" "$line2"
 [ -n "$rate_lines" ] && printf "\n\n%b" "$rate_lines"
 
 exit 0

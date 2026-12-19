@@ -5,6 +5,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 TARGET_DIR="$HOME/.claude"
 TARGET="${TARGET_DIR}/statusline.sh"
+PACE_TARGET="${TARGET_DIR}/statusline-pace.py"
 CONFIG_SRC="${SCRIPT_DIR}/statusline-config.json"
 CONFIG_TARGET="${TARGET_DIR}/statusline-config.json"
 SETTINGS="${TARGET_DIR}/settings.json"
@@ -26,6 +27,10 @@ if [ "${1:-}" = "--uninstall" ]; then
     if [ -f "$CONFIG_TARGET" ]; then
         rm "$CONFIG_TARGET"
         echo "Removed $CONFIG_TARGET"
+    fi
+    if [ -f "$PACE_TARGET" ]; then
+        rm "$PACE_TARGET"
+        echo "Removed $PACE_TARGET"
     fi
     # Remove statusLine from settings.json
     if [ -f "$SETTINGS" ]; then
@@ -79,6 +84,15 @@ cp "${SCRIPT_DIR}/statusline.sh" "$TARGET"
 chmod +x "$TARGET"
 echo "Installed statusline.sh to $TARGET"
 
+# ─── Copy pace helper (optional: without python3 the bars stay plain) ────────
+if command -v python3 &>/dev/null; then
+    cp "${SCRIPT_DIR}/pace.py" "$PACE_TARGET"
+    chmod +x "$PACE_TARGET"
+    echo "Installed pace helper to $PACE_TARGET"
+else
+    echo "python3 not found: skipping pace helper (bars stay plain)"
+fi
+
 # ─── Copy config (only if not already present — preserve user edits) ─────────
 if [ ! -f "$CONFIG_TARGET" ]; then
     cp "$CONFIG_SRC" "$CONFIG_TARGET"
@@ -111,6 +125,7 @@ echo "Installed! Restart Claude Code to see your statusline."
 echo ""
 echo "Files:"
 echo "  $TARGET                  (statusline script)"
+echo "  $PACE_TARGET     (pace markers and pace line)"
 echo "  $CONFIG_TARGET     (toggle lines on/off)"
 echo ""
 echo "To uninstall: bash install.sh --uninstall"

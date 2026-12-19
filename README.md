@@ -1,40 +1,77 @@
 # claude-statusline
 
-A custom Claude Code statusline combining the clean UI of [kamranahmedse/claude-statusline](https://github.com/kamranahmedse/claude-statusline) with the detailed info from [jarrodwatts/claude-hud](https://github.com/jarrodwatts/claude-hud).
+A compact Claude Code statusline that shows your 5-hour and weekly usage, and tells you whether you are **behind or ahead of the pace** needed to use the whole weekly quota before it resets.
+
+Built on ideas from [kamranahmedse/claude-statusline](https://github.com/kamranahmedse/claude-statusline) and [jarrodwatts/claude-hud](https://github.com/jarrodwatts/claude-hud).
 
 ## Preview
 
 ```
-Opus 4.6 Bedrock │ my-project (main*↑2) │ 30m0s │ $2.50 │ v2.1.81
-●●●●●●●●●●●○○○○ 75% used  in:15k out:35k cache:80kr+1kw  (50k left of 200k)
-+500 -42 lines  │  api: 15m0s (50% of session)  │  speed: 38 tok/s
-5hr ●●●○○○○○○○ 28% ⟳ 19:00  │  7day ●●●●●●●●○○ 79% ⟳ Mar 27
-1 CLAUDE.md  │  3 MCPs  │  2 hooks
-⚡ Bash (npm test)
-⚙ agents: Research repo [Explore], Run tests [general-purpose]
+Opus 4.6 │ ✍️ 11% │ $2.50
+my-project (main*) │ ▸ fixing login bug
+
+current ●●●○◎○○○○○  30% ◎54% ⟳ 9:40pm (1h)
+weekly  ●●●●●○○◎○○  50% ◎81% ⟳ dec 21, 3:00am (1d)
+🟢 落後 -32% · 要 1.6%/h · 5h 目標 54%
 ```
 
 ## Lines
 
-| # | Name | Shows |
-|---|------|-------|
-| 1 | **header** | Model + provider, project dir, git branch/dirty/ahead/behind, session duration, cost, CC version |
-| 2 | **context** | Context window bar (15-wide), % used, token breakdown (in/out/cache read+write), tokens remaining, >200k warning |
-| 3 | **stats** | Lines added/removed, API time (% of session), output speed (tok/s) |
-| 4 | **rate_limits** | 5-hour and 7-day rate limit bars with color-coded thresholds and reset times |
-| 5 | **env** | CLAUDE.md file count, MCP server count, hooks count |
-| 6 | **tools** | Current tool being executed (with target file/command) |
-| 7 | **agents** | Running subagents with description and type |
+| # | Shows |
+|---|-------|
+| 1 | Model, context window used, session cost (and session time when available) |
+| 2 | Directory, git branch (`*` = dirty), optional task label |
+| 3 | `current` bar: 5-hour usage and when it resets |
+| 4 | `weekly` bar: 7-day usage and when it resets |
+| 5 | Pace line (see below) |
 
-Lines 4-7 only appear when there is data to show.
+Usage bars turn green, orange, yellow and red as you use more of the quota.
+
+## How to read the pace markers
+
+Each usage bar has 10 cells.
+
+| Symbol | Meaning |
+|---|---|
+| `●` | Used so far |
+| `○` (cyan) | Still free, up to the end of the bar (100%) |
+| `◎` (bold cyan) | Where pace says you should be, with the number after the percentage |
+
+- **weekly**: `◎` is where you should be **right now** if you spread usage evenly from the start of the week to the reset. `50% ◎81%` means you have used 50% and an even pace would be at 81%.
+- **current** (5-hour): `◎` is where you should be **by the end of this window** to finish the week at 100%.
+- If `●` has passed `◎`, you are ahead of pace.
+
+### The pace line
+
+```
+🟢 落後 -32% · 要 1.6%/h · 5h 目標 54%
+```
+
+| Part | Meaning |
+|---|---|
+| 🟢 落後 / 🟡 剛好 / 🔴 超前 | Behind pace (room to spend), on track, or ahead (slow down). "On track" means within 5 points of even pace |
+| `-32%` | Weekly usage minus even-pace usage, in points |
+| `要 1.6%/h` | Weekly quota you must use per hour to reach exactly 100% at the reset |
+| `5h 目標 54%` | Where the 5-hour bar should be by the end of this window |
+| `用唔盡` | Shown when the 5-hour limit makes it impossible to use the rest of the week |
+
+### How it is computed
+
+```
+ideal       = time since week start / 7 days
+gap         = used - ideal
+per hour    = (100 - used) / hours until reset
+5h target   = 5h used + per-hour need x hours left in this window
+```
+
+The 5-hour bar is converted to weekly units with one estimate: a full 5-hour window is about 12% of the weekly quota (`FIVE_TO_WEEK` in `pace.py`). Change it if your plan behaves differently. All figures are estimates.
 
 ## Requirements
 
 - **macOS** or **Linux**
 - `jq`, `git`, `bc`
+- `python3` (optional; without it the pace markers and pace line are hidden and the bars stay plain)
 - Claude Code v2.1.6+ (for rate limit data)
-
-### Install dependencies
 
 ```bash
 # macOS
@@ -47,30 +84,22 @@ sudo apt install jq git bc
 ## Install
 
 ```bash
-git clone https://github.com/YOUR_USERNAME/claude-statusline.git
+git clone https://github.com/wkliwk/claude-statusline.git
 cd claude-statusline
 bash install.sh
 ```
 
-Then restart Claude Code.
+Then restart Claude Code. The installer copies `statusline.sh` and `pace.py` (as `statusline-pace.py`) into `~/.claude`, backs up an existing different statusline, and sets `statusLine` in `settings.json`.
 
-## Configuration
+## Task label (optional)
 
-Toggle lines on/off by editing `~/.claude/statusline-config.json`:
+Line 2 can show a short label for what a session is doing. Write it to a file named after the working directory:
 
-```json
-{
-  "show_header": true,
-  "show_context": true,
-  "show_stats": true,
-  "show_rate_limits": true,
-  "show_env": true,
-  "show_tools": true,
-  "show_agents": true
-}
+```bash
+mkdir -p /tmp/claude && printf '%s\n' "fixing login bug" > "/tmp/claude/cc-task-$(printf '%s' "$PWD" | md5 -q).txt"
 ```
 
-Set any value to `false` to hide that line. Changes take effect immediately.
+Remove the file to clear it. On Linux use `md5sum | cut -c1-8` in place of `md5 -q`.
 
 ## Update
 
@@ -80,16 +109,20 @@ git pull
 bash install.sh
 ```
 
-Your config file is preserved during updates.
-
 ## Uninstall
 
 ```bash
 bash install.sh --uninstall
 ```
 
+## Tests
+
+```bash
+python3 -m unittest
+```
+
 ## How it works
 
-Claude Code pipes JSON status data to the script via stdin on every update (~300ms). The script parses it with `jq`, gathers git info (cached 5s), reads the transcript for tool/agent activity (cached 2-3s), and outputs ANSI-colored text to stdout.
+Claude Code pipes JSON status data to `statusline.sh` on every update. The script reads it with `jq`, reads usage from the Anthropic usage endpoint (cached 60 s in `/tmp/claude`), and prints ANSI-coloured text.
 
-No external services, no Node.js, no background processes. Just a single bash script.
+For the pace markers it pipes that same usage JSON into `pace.py`, which does only arithmetic: no network, no files, no extra dependencies. It adds about 0.1 s. If `pace.py` is missing or fails, the markers and pace line disappear and everything else is unchanged.
